@@ -33,6 +33,10 @@ class VhsRenderer(
     private var cameraSurfaceTexture: SurfaceTexture? = null
     private var glReady = false
     private val textureMatrix = FloatArray(16).also { Matrix.setIdentityM(it, 0) }
+    private val orientedTextureMatrix = FloatArray(16)
+    private val orientationMatrix = FloatArray(16)
+    @Volatile private var cameraRotationDegrees = 0
+    @Volatile private var mirrorCamera = false
     private var frameAvailable = false
     private var startNs = 0L
     private var outputWidth = 1
@@ -110,9 +114,19 @@ class VhsRenderer(
         GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, overlayTexture)
         GLES30.glUniform1i(GLES30.glGetUniformLocation(program, "uOverlay"), 1)
-        GLES30.glUniformMatrix4fv(GLES30.glGetUniformLocation(program, "uTexMatrix"), 1, false, textureMatrix, 0)
+        val rotationDegrees = cameraRotationDegrees
+        Matrix.setIdentityM(orientationMatrix, 0)
+        Matrix.translateM(orientationMatrix, 0, 0.5f, 0.5f, 0f)
+        if (mirrorCamera) Matrix.scaleM(orientationMatrix, 0, -1f, 1f, 1f)
+        Matrix.rotateM(orientationMatrix, 0, rotationDegrees.toFloat(), 0f, 0f, 1f)
+        Matrix.translateM(orientationMatrix, 0, -0.5f, -0.5f, 0f)
+        Matrix.multiplyMM(orientedTextureMatrix, 0, textureMatrix, 0, orientationMatrix, 0)
+        GLES30.glUniformMatrix4fv(GLES30.glGetUniformLocation(program, "uTexMatrix"), 1, false, orientedTextureMatrix, 0)
         GLES30.glUniform1f(GLES30.glGetUniformLocation(program, "uTime"), time)
-        GLES30.glUniform1f(GLES30.glGetUniformLocation(program, "uAspect"), width.toFloat() / height)
+        GLES30.glUniform1f(
+            GLES30.glGetUniformLocation(program, "uAspect"),
+            if (rotationDegrees % 180 == 0) width.toFloat() / height else height.toFloat() / width,
+        )
         GLES30.glUniform1f(GLES30.glGetUniformLocation(program, "uLumaBlur"), parameters.lumaBlurPixels / CAMERA_WIDTH)
         GLES30.glUniform1f(GLES30.glGetUniformLocation(program, "uChromaBleed"), parameters.chromaBleedPixels / CAMERA_WIDTH)
         GLES30.glUniform1f(GLES30.glGetUniformLocation(program, "uColorNoise"), parameters.colorNoise)
@@ -165,6 +179,12 @@ class VhsRenderer(
         recordingEngine = engine
         isRecording = engine != null
         overlaySecond = -1
+    }
+
+    fun setCameraTransform(rotationDegrees: Int, mirror: Boolean) {
+        cameraRotationDegrees = ((rotationDegrees % 360) + 360) % 360
+        mirrorCamera = mirror
+        view.requestRender()
     }
 
     fun requestPhoto(callback: (Bitmap) -> Unit) {
@@ -368,7 +388,7 @@ void main(){
   color+=(hash(gl_FragCoord.xy+uTime)-.5)*uGrain;
   color-=head*.08*(.5+.5*sin(line*2.1+uTime*31.));
   vec2 q=uv*(1.-uv.yx); color*=1.-uVignette*(1.-16.*q.x*q.y);
-  vec4 osd=VHS_TEXTURE(uOverlay,uv); color=mix(color,osd.rgb,osd.a);
+  vec4 osd=VHS_TEXTURE(uOverlay,vec2(uv.x,1.-uv.y)); color=mix(color,osd.rgb,osd.a);
   VHS_OUTPUT=vec4(clamp(color,0.,1.),1.);
 }
 """

@@ -3,6 +3,8 @@ package cat.alysis.vhscam
 import android.Manifest
 import android.app.AlertDialog
 import android.content.ContentValues
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraManager
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Bitmap
@@ -89,7 +91,7 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener { capturePhoto() }
         }
         status = TextView(this).apply {
-            text = "VHS CAM  0.1.2"
+            text = "VHS CAM  0.1.3"
             setTextColor(Color.rgb(255, 106, 0))
             setBackgroundColor(Color.argb(150, 0, 0, 0))
             setPadding(20, 10, 20, 10)
@@ -111,6 +113,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun bindCamera() {
         if (!hasPermissions()) return
+        updateCameraTransform()
         val surface = cameraSurface ?: return
         val future = ProcessCameraProvider.getInstance(this)
         future.addListener({
@@ -127,7 +130,7 @@ class MainActivity : AppCompatActivity() {
                         }
                     }
                 provider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, preview)
-                status.text = "VHS CAM  0.1.2"
+                status.text = "VHS CAM  0.1.3"
             }.onFailure { error ->
                 status.text = "Camera unavailable"
                 Toast.makeText(this, error.message ?: "Could not start camera", Toast.LENGTH_LONG).show()
@@ -250,9 +253,34 @@ class MainActivity : AppCompatActivity() {
         return uri
     }
 
+    private fun updateCameraTransform() {
+        val cameraManager = getSystemService(CameraManager::class.java)
+        val cameraId = cameraManager.cameraIdList.firstOrNull { id ->
+            cameraManager.getCameraCharacteristics(id).get(CameraCharacteristics.LENS_FACING) ==
+                CameraCharacteristics.LENS_FACING_BACK
+        } ?: return
+        val characteristics = cameraManager.getCameraCharacteristics(cameraId)
+        val sensorOrientation = characteristics.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: return
+        val frontCamera = characteristics.get(CameraCharacteristics.LENS_FACING) ==
+            CameraCharacteristics.LENS_FACING_FRONT
+        val displayDegrees = when (displayRotation()) {
+            Surface.ROTATION_90 -> 90
+            Surface.ROTATION_180 -> 180
+            Surface.ROTATION_270 -> 270
+            else -> 0
+        }
+        val rotationDegrees = if (frontCamera) {
+            (sensorOrientation + displayDegrees) % 360
+        } else {
+            (sensorOrientation - displayDegrees + 360) % 360
+        }
+        renderer.setCameraTransform(rotationDegrees, frontCamera)
+    }
+
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         preview?.targetRotation = displayRotation()
+        updateCameraTransform()
     }
 
     override fun onPause() {
@@ -264,6 +292,7 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         glView.onResume()
+        updateCameraTransform()
     }
 
     override fun onDestroy() {
