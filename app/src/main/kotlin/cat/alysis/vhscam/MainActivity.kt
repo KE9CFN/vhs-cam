@@ -9,6 +9,7 @@ import android.graphics.Bitmap
 import android.graphics.Color
 import android.net.Uri
 import android.opengl.GLSurfaceView
+import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.provider.MediaStore
@@ -43,16 +44,23 @@ class MainActivity : AppCompatActivity() {
     private var recording: RecordingEngine? = null
     private val ioExecutor = Executors.newSingleThreadExecutor()
 
-    private val permissionRequest = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { grants ->
-        if (grants.values.all { it }) bindCamera() else status.text = "Camera and microphone permissions are required"
+    private val permissionRequest = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+        if (hasPermissions()) bindCamera() else status.text = "Camera and microphone permissions are required"
+        requestCrashNotificationPermission()
     }
+    private val notificationPermissionRequest = registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_FULLSCREEN or
             View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
         setContentView(buildContent())
-        if (hasPermissions()) bindCamera() else permissionRequest.launch(arrayOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO))
+        if (hasPermissions()) {
+            bindCamera()
+            requestCrashNotificationPermission()
+        } else {
+            permissionRequest.launch(arrayOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO))
+        }
     }
 
     private fun buildContent(): View {
@@ -81,7 +89,7 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener { capturePhoto() }
         }
         status = TextView(this).apply {
-            text = "VHS CAM  0.1"
+            text = "VHS CAM  0.1.1"
             setTextColor(Color.rgb(255, 106, 0))
             setBackgroundColor(Color.argb(150, 0, 0, 0))
             setPadding(20, 10, 20, 10)
@@ -102,22 +110,28 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun bindCamera() {
+        if (!hasPermissions()) return
         val surface = cameraSurface ?: return
         val future = ProcessCameraProvider.getInstance(this)
         future.addListener({
-            val provider = future.get()
-            provider.unbindAll()
-            preview = Preview.Builder()
-                .setTargetResolution(Size(VhsRenderer.CAMERA_WIDTH, VhsRenderer.CAMERA_HEIGHT))
-                .setTargetRotation(displayRotation())
-                .build()
-                .also { useCase ->
-                    useCase.setSurfaceProvider { request ->
-                        request.provideSurface(surface, ContextCompat.getMainExecutor(this)) { }
+            runCatching {
+                val provider = future.get()
+                provider.unbindAll()
+                preview = Preview.Builder()
+                    .setTargetResolution(Size(VhsRenderer.CAMERA_WIDTH, VhsRenderer.CAMERA_HEIGHT))
+                    .setTargetRotation(displayRotation())
+                    .build()
+                    .also { useCase ->
+                        useCase.setSurfaceProvider { request ->
+                            request.provideSurface(surface, ContextCompat.getMainExecutor(this)) { }
+                        }
                     }
-                }
-            provider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, preview)
-            status.text = "VHS CAM  0.1"
+                provider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, preview)
+                status.text = "VHS CAM  0.1.1"
+            }.onFailure { error ->
+                status.text = "Camera unavailable"
+                Toast.makeText(this, error.message ?: "Could not start camera", Toast.LENGTH_LONG).show()
+            }
         }, ContextCompat.getMainExecutor(this))
     }
 
@@ -261,6 +275,14 @@ class MainActivity : AppCompatActivity() {
 
     private fun hasPermissions() = arrayOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO).all {
         ContextCompat.checkSelfPermission(this, it) == PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun requestCrashNotificationPermission() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            notificationPermissionRequest.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
     }
 
     @Suppress("DEPRECATION")

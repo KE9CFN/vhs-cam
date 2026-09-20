@@ -9,7 +9,9 @@ import android.opengl.GLES11Ext
 import android.opengl.GLES30
 import android.opengl.GLSurfaceView
 import android.opengl.Matrix
+import android.util.Log
 import android.view.Surface
+import android.widget.Toast
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.text.SimpleDateFormat
@@ -24,9 +26,12 @@ class VhsRenderer(
     private val onCameraSurface: (Surface, Int, Int) -> Unit,
 ) : GLSurfaceView.Renderer, SurfaceTexture.OnFrameAvailableListener {
     private var program = 0
+    private var positionBuffer = 0
+    private var positionAttribute = -1
     private var cameraTexture = 0
     private var overlayTexture = 0
     private var cameraSurfaceTexture: SurfaceTexture? = null
+    private var glReady = false
     private val textureMatrix = FloatArray(16).also { Matrix.setIdentityM(it, 0) }
     private var frameAvailable = false
     private var startNs = 0L
@@ -38,16 +43,34 @@ class VhsRenderer(
     @Volatile private var photoCallback: ((Bitmap) -> Unit)? = null
 
     override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
-        program = Gl.createProgram(VERTEX_SHADER, FRAGMENT_SHADER)
-        cameraTexture = Gl.createExternalTexture()
-        overlayTexture = Gl.createTexture2d()
-        cameraSurfaceTexture = SurfaceTexture(cameraTexture).also {
-            it.setDefaultBufferSize(CAMERA_WIDTH, CAMERA_HEIGHT)
-            it.setOnFrameAvailableListener(this)
-            onCameraSurface(Surface(it), CAMERA_WIDTH, CAMERA_HEIGHT)
+        glReady = false
+        try {
+            releaseGlResources()
+            val selectedProgram = Gl.createProgramWithFallback()
+            program = selectedProgram.handle
+            if (selectedProgram.needsPositionBuffer) {
+                positionAttribute = GLES30.glGetAttribLocation(program, "aPosition")
+                check(positionAttribute >= 0) { "GL fallback program has no aPosition attribute" }
+                positionBuffer = Gl.createPositionBuffer()
+            }
+            cameraTexture = Gl.createExternalTexture()
+            overlayTexture = Gl.createTexture2d()
+            cameraSurfaceTexture = SurfaceTexture(cameraTexture).also {
+                it.setDefaultBufferSize(CAMERA_WIDTH, CAMERA_HEIGHT)
+                it.setOnFrameAvailableListener(this)
+                onCameraSurface(Surface(it), CAMERA_WIDTH, CAMERA_HEIGHT)
+            }
+            startNs = System.nanoTime()
+            GLES30.glClearColor(0f, 0f, 0f, 1f)
+            glReady = true
+        } catch (error: Throwable) {
+            releaseGlResources()
+            Log.e(TAG, "OpenGL initialization failed", error)
+            val message = error.message ?: error.javaClass.simpleName
+            view.post {
+                Toast.makeText(view.context, "VHS renderer failed: $message", Toast.LENGTH_LONG).show()
+            }
         }
-        startNs = System.nanoTime()
-        GLES30.glClearColor(0f, 0f, 0f, 1f)
     }
 
     override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
@@ -56,6 +79,7 @@ class VhsRenderer(
     }
 
     override fun onDrawFrame(gl: GL10?) {
+        if (!glReady) return
         synchronized(this) {
             if (frameAvailable) {
                 cameraSurfaceTexture?.updateTexImage()
@@ -98,7 +122,16 @@ class VhsRenderer(
         GLES30.glUniform1f(GLES30.glGetUniformLocation(program, "uTear"), parameters.lineTearStrength)
         GLES30.glUniform1f(GLES30.glGetUniformLocation(program, "uGrain"), parameters.grain)
         GLES30.glUniform1f(GLES30.glGetUniformLocation(program, "uVignette"), parameters.vignette)
+        if (positionBuffer != 0) {
+            GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, positionBuffer)
+            GLES30.glEnableVertexAttribArray(positionAttribute)
+            GLES30.glVertexAttribPointer(positionAttribute, 2, GLES30.GL_FLOAT, false, 0, 0)
+        }
         GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
+        if (positionBuffer != 0) {
+            GLES30.glDisableVertexAttribArray(positionAttribute)
+            GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, 0)
+        }
     }
 
     private fun updateOverlayIfNeeded(elapsed: Float) {
@@ -158,32 +191,100 @@ class VhsRenderer(
     }
 
     fun release() {
+        releaseGlResources()
+    }
+
+    private fun releaseGlResources() {
         cameraSurfaceTexture?.release()
         cameraSurfaceTexture = null
+        if (positionBuffer != 0) GLES30.glDeleteBuffers(1, intArrayOf(positionBuffer), 0)
+        if (cameraTexture != 0 || overlayTexture != 0) {
+            GLES30.glDeleteTextures(2, intArrayOf(cameraTexture, overlayTexture), 0)
+        }
+        if (program != 0) GLES30.glDeleteProgram(program)
+        positionBuffer = 0
+        positionAttribute = -1
+        cameraTexture = 0
+        overlayTexture = 0
+        program = 0
+        glReady = false
     }
 
     private object Gl {
-        fun createProgram(vertexSource: String, fragmentSource: String): Int {
-            val vertex = compile(GLES30.GL_VERTEX_SHADER, vertexSource)
-            val fragment = compile(GLES30.GL_FRAGMENT_SHADER, fragmentSource)
-            return GLES30.glCreateProgram().also {
-                GLES30.glAttachShader(it, vertex)
-                GLES30.glAttachShader(it, fragment)
-                GLES30.glLinkProgram(it)
-                val status = IntArray(1)
-                GLES30.glGetProgramiv(it, GLES30.GL_LINK_STATUS, status, 0)
-                check(status[0] == GLES30.GL_TRUE) { "GL program link failed: ${GLES30.glGetProgramInfoLog(it)}" }
-                GLES30.glDeleteShader(vertex)
-                GLES30.glDeleteShader(fragment)
+        data class Program(val handle: Int, val needsPositionBuffer: Boolean)
+
+        fun createProgramWithFallback(): Program {
+            return try {
+                Program(createProgram(VERTEX_SHADER_300, FRAGMENT_SHADER_300), false)
+            } catch (primaryError: Throwable) {
+                Log.w(TAG, "OpenGL ES 3 external-texture shader failed; trying ES 2 shader", primaryError)
+                try {
+                    Program(createProgram(VERTEX_SHADER_100, FRAGMENT_SHADER_100), true)
+                } catch (fallbackError: Throwable) {
+                    fallbackError.addSuppressed(primaryError)
+                    throw IllegalStateException(
+                        "Both external-texture shaders failed: ${fallbackError.message}",
+                        fallbackError,
+                    )
+                }
             }
         }
 
-        private fun compile(type: Int, source: String): Int = GLES30.glCreateShader(type).also {
-            GLES30.glShaderSource(it, source)
-            GLES30.glCompileShader(it)
+        private fun createProgram(vertexSource: String, fragmentSource: String): Int {
+            val vertex = compile(GLES30.GL_VERTEX_SHADER, vertexSource)
+            val fragment = try {
+                compile(GLES30.GL_FRAGMENT_SHADER, fragmentSource)
+            } catch (error: Throwable) {
+                GLES30.glDeleteShader(vertex)
+                throw error
+            }
+            val handle = GLES30.glCreateProgram()
+            GLES30.glAttachShader(handle, vertex)
+            GLES30.glAttachShader(handle, fragment)
+            GLES30.glLinkProgram(handle)
             val status = IntArray(1)
-            GLES30.glGetShaderiv(it, GLES30.GL_COMPILE_STATUS, status, 0)
-            check(status[0] == GLES30.GL_TRUE) { "GL shader compile failed: ${GLES30.glGetShaderInfoLog(it)}" }
+            GLES30.glGetProgramiv(handle, GLES30.GL_LINK_STATUS, status, 0)
+            val log = GLES30.glGetProgramInfoLog(handle)
+            GLES30.glDeleteShader(vertex)
+            GLES30.glDeleteShader(fragment)
+            if (status[0] != GLES30.GL_TRUE) {
+                GLES30.glDeleteProgram(handle)
+                error("GL program link failed: $log")
+            }
+            return handle
+        }
+
+        private fun compile(type: Int, source: String): Int {
+            val shader = GLES30.glCreateShader(type)
+            GLES30.glShaderSource(shader, source)
+            GLES30.glCompileShader(shader)
+            val status = IntArray(1)
+            GLES30.glGetShaderiv(shader, GLES30.GL_COMPILE_STATUS, status, 0)
+            if (status[0] != GLES30.GL_TRUE) {
+                val log = GLES30.glGetShaderInfoLog(shader)
+                GLES30.glDeleteShader(shader)
+                error("GL shader compile failed: $log")
+            }
+            return shader
+        }
+
+        fun createPositionBuffer(): Int {
+            val vertices = ByteBuffer.allocateDirect(8 * Float.SIZE_BYTES)
+                .order(ByteOrder.nativeOrder())
+                .asFloatBuffer()
+                .put(floatArrayOf(-1f, -1f, 1f, -1f, -1f, 1f, 1f, 1f))
+                .apply { position(0) }
+            return IntArray(1).also {
+                GLES30.glGenBuffers(1, it, 0)
+                GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, it[0])
+                GLES30.glBufferData(
+                    GLES30.GL_ARRAY_BUFFER,
+                    vertices.capacity() * Float.SIZE_BYTES,
+                    vertices,
+                    GLES30.GL_STATIC_DRAW,
+                )
+                GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, 0)
+            }[0]
         }
 
         fun createExternalTexture(): Int = IntArray(1).also {
@@ -209,16 +310,36 @@ class VhsRenderer(
         const val CAMERA_WIDTH = 1920
         const val CAMERA_HEIGHT = 1080
 
-        private const val VERTEX_SHADER = """#version 300 es
+        private const val TAG = "VhsRenderer"
+
+        private const val VERTEX_SHADER_300 = """#version 300 es
 out vec2 vUv;
 const vec2 POSITIONS[4] = vec2[4](vec2(-1.,-1.), vec2(1.,-1.), vec2(-1.,1.), vec2(1.,1.));
 void main() { vec2 p=POSITIONS[gl_VertexID]; gl_Position=vec4(p,0.,1.); vUv=p*.5+.5; }
 """
-        private const val FRAGMENT_SHADER = """#version 300 es
-#extension GL_OES_EGL_image_external_essl3 : require
+        private const val VERTEX_SHADER_100 = """#version 100
+attribute vec2 aPosition;
+varying vec2 vUv;
+void main() { gl_Position=vec4(aPosition,0.,1.); vUv=aPosition*.5+.5; }
+"""
+        private val FRAGMENT_SHADER_300 = """#version 300 es
+#extension GL_OES_EGL_image_external_essl3 : enable
 precision highp float;
 in vec2 vUv;
 out vec4 outColor;
+#define VHS_TEXTURE texture
+#define VHS_OUTPUT outColor
+""" + FRAGMENT_SHADER_BODY
+
+        private val FRAGMENT_SHADER_100 = """#version 100
+#extension GL_OES_EGL_image_external : require
+precision highp float;
+varying vec2 vUv;
+#define VHS_TEXTURE texture2D
+#define VHS_OUTPUT gl_FragColor
+""" + FRAGMENT_SHADER_BODY
+
+        private const val FRAGMENT_SHADER_BODY = """
 uniform samplerExternalOES uCamera;
 uniform sampler2D uOverlay;
 uniform mat4 uTexMatrix;
@@ -226,13 +347,13 @@ uniform float uTime,uAspect,uLumaBlur,uChromaBleed,uColorNoise,uHeadHeight,uHead
 float hash(vec2 p){ return fract(sin(dot(p,vec2(127.1,311.7))+uTime*41.3)*43758.5453); }
 vec3 rgb2yiq(vec3 c){ return mat3(.299,.596,.211,.587,-.274,-.523,.114,-.322,.312)*c; }
 vec3 yiq2rgb(vec3 c){ return mat3(1.,1.,1.,.956,-.272,-1.106,.621,-.647,1.703)*c; }
-vec3 sampleCamera(vec2 uv){ return texture(uCamera,(uTexMatrix*vec4(uv,0.,1.)).xy).rgb; }
+vec3 sampleCamera(vec2 uv){ return VHS_TEXTURE(uCamera,(uTexMatrix*vec4(uv,0.,1.)).xy).rgb; }
 void main(){
   const float target=1.3333333;
   vec2 uv=vUv; bool bars=false;
   if(uAspect>target){ float w=target/uAspect; bars=abs(uv.x-.5)>.5*w; uv.x=(uv.x-(.5-.5*w))/w; }
   else { float h=uAspect/target; bars=abs(uv.y-.5)>.5*h; uv.y=(uv.y-(.5-.5*h))/h; }
-  if(bars){ outColor=vec4(0.,0.,0.,1.); return; }
+  if(bars){ VHS_OUTPUT=vec4(0.,0.,0.,1.); return; }
   float line=floor(uv.y*1080.); float event=step(.965,hash(vec2(floor(uTime*3.),17.)));
   float tearBand=smoothstep(.018,0.,abs(uv.y-hash(vec2(floor(uTime*3.),9.))));
   uv.y=fract(uv.y+sin(uTime*47.)*uJitter*event);
@@ -247,8 +368,8 @@ void main(){
   color+=(hash(gl_FragCoord.xy+uTime)-.5)*uGrain;
   color-=head*.08*(.5+.5*sin(line*2.1+uTime*31.));
   vec2 q=uv*(1.-uv.yx); color*=1.-uVignette*(1.-16.*q.x*q.y);
-  vec4 osd=texture(uOverlay,uv); color=mix(color,osd.rgb,osd.a);
-  outColor=vec4(clamp(color,0.,1.),1.);
+  vec4 osd=VHS_TEXTURE(uOverlay,uv); color=mix(color,osd.rgb,osd.a);
+  VHS_OUTPUT=vec4(clamp(color,0.,1.),1.);
 }
 """
     }
