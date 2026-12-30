@@ -91,7 +91,7 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener { capturePhoto() }
         }
         status = TextView(this).apply {
-            text = "VHS CAM  0.1.3"
+            text = "VHS CAM  0.1.4"
             setTextColor(Color.rgb(255, 106, 0))
             setBackgroundColor(Color.argb(150, 0, 0, 0))
             setPadding(20, 10, 20, 10)
@@ -130,7 +130,7 @@ class MainActivity : AppCompatActivity() {
                         }
                     }
                 provider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, preview)
-                status.text = "VHS CAM  0.1.3"
+                status.text = "VHS CAM  0.1.4"
             }.onFailure { error ->
                 status.text = "Camera unavailable"
                 Toast.makeText(this, error.message ?: "Could not start camera", Toast.LENGTH_LONG).show()

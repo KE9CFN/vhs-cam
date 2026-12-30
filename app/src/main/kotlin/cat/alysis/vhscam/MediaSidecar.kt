@@ -36,7 +36,8 @@ object MediaSidecar {
         val values = ContentValues().apply {
             put(MediaStore.MediaColumns.DISPLAY_NAME, "$baseName.vhs.json")
             put(MediaStore.MediaColumns.MIME_TYPE, "application/json")
-            put(MediaStore.MediaColumns.RELATIVE_PATH, "${Environment.DIRECTORY_MOVIES}/VHSCam")
+            // Android 11+ only lets non-media files into Documents or Download through MediaStore.
+            put(MediaStore.MediaColumns.RELATIVE_PATH, "${Environment.DIRECTORY_DOCUMENTS}/VHSCam")
             put(MediaStore.MediaColumns.IS_PENDING, 1)
         }
         val collection = MediaStore.Files.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)

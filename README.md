@@ -8,7 +8,7 @@ VHS Cam is an open-source Android camcorder that renders a deliberately imperfec
 - 4:3 picture area with black bars, horizontal luma blur, chroma bleed, color-under noise, head-switching distortion, intermittent tracking tears, grain, and vignette.
 - H.264 recording from the exact same GL render surface, including the burned-in orange date/time, blinking `REC ●`, and `PLAY ▶` overlay.
 - Clean mono AAC microphone track in the original MP4. Audio degradation is never destructive at capture time.
-- A `.vhs.json` sidecar beside each original in `Movies/VHSCam`, followed by an editable export dialog that makes a second MP4 with 6 kHz low-pass, subtle pitch wobble, and hiss.
+- A `.vhs.json` sidecar for each original in `Documents/VHSCam` (Android 11+ does not allow it beside the video), followed by an editable export dialog that makes a second MP4 with 6 kHz low-pass, subtle pitch wobble, and hiss.
 - Photo shutter that reads the same rendered GL frame and saves a burned-in JPEG to `Pictures/VHSCam`.
 - Resizable, full-sensor activity that keeps the camera and GL renderer alive across cover/inner screen, fold, and orientation configuration changes.
 
