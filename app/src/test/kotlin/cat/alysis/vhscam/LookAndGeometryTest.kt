@@ -40,6 +40,44 @@ class LookAndGeometryTest {
     }
 
     @Test
+    fun newControlsDefaultToOffSoOlderSavedLooksLoadUnchanged() {
+        val look = VhsParameters()
+        for (off in listOf(look.flicker, look.scratches, look.dust, look.weave, look.gate, look.leak, look.pixelate, look.posterize)) {
+            assertEquals(0f, off)
+        }
+        assertEquals(1f, look.contrast)
+        assertEquals(30f, look.frameRate)
+        assertEquals(0f, look.pixelRows)
+        assertEquals(0f, look.posterizeLevels)
+        // What 0.2.0 saved: none of the new keys, and no "enabled" for the on-screen display.
+        val saved = mapOf("grain" to "0.1", "tone" to "SEPIA", "crtCurve" to "0.3")
+        assertEquals(VhsParameters(grain = 0.1f, tone = Tone.SEPIA, crtCurve = 0.3f), VhsParameters.fromMap(saved))
+        assertTrue(OverlaySettings.fromMap(mapOf("cornerLabel" to "REC")).enabled)
+        assertTrue(!OverlaySettings.fromMap(OverlaySettings(enabled = false).toMap()).enabled)
+    }
+
+    @Test
+    fun presetsMatchTheCamerasTheyAreNamedFor() {
+        fun look(name: String) = LookPreset.ALL.single { it.name == name }
+        // Regular 8mm and hand-cranked film ran at 16 pictures a second, Super 8 at 18.
+        assertEquals(16f, look("SILENT FILM").look.frameRate)
+        assertEquals(18f, look("SUPER 8").look.frameRate)
+        // The toy camcorder drew 90 rows; the pocket camera 112 rows in four shades.
+        assertEquals(90f, look("TOY CAMCORDER '87").look.pixelRows, 0.5f)
+        assertEquals(112f, look("POCKET CAM '98").look.pixelRows, 0.5f)
+        assertEquals(4f, look("POCKET CAM '98").look.posterizeLevels)
+        assertEquals(144f, look("FLIP PHONE '04").look.pixelRows, 0.5f)
+        assertEquals(240f, look("WEBCAM '99").look.pixelRows, 0.5f)
+        // Only tape has a head-switch band; film and digital looks have none.
+        for (preset in LookPreset.ALL.filter { it.group == PresetGroup.FILM || it.group == PresetGroup.DIGITAL }) {
+            assertEquals(preset.name, 0f, preset.look.headSwitchHeight)
+            assertEquals(preset.name, 0f, preset.look.glitchRate)
+        }
+        assertTrue(LookPreset.ALL.filter { it.group == PresetGroup.FILM }.none { it.display })
+        assertEquals(LookPreset.ALL.size, LookPreset.ALL.map { it.name }.toSet().size)
+    }
+
+    @Test
     fun savedLookWithJunkFallsBackToDefaults() {
         val look = VhsParameters.fromMap(mapOf("grain" to "9", "lumaBlur" to "abc", "tone" to "PURPLE"))
         assertEquals(0.25f, look.grain)

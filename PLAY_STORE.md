@@ -15,7 +15,7 @@ export JAVA_HOME="/c/Program Files/Android/Android Studio1/jbr"
 ```
 
 - **Upload key:** `%USERPROFILE%\vhscam-signing\vhscam-upload.jks`, password in `keystore.properties` beside it. Back up that folder.
-- Bump `versionCode` in `app/build.gradle.kts` for every upload; the on-screen label reads the version from the installed package.
+- Bump `versionCode` in `app/build.gradle.kts` for every upload; the version shown at the foot of the look panel is read from the installed package.
 
 ## Releases
 
@@ -23,3 +23,4 @@ export JAVA_HOME="/c/Program Files/Android/Android Studio1/jbr"
 |---|---|---|---|
 | 2026-12-30 | 5 (0.1.4) | Internal | First test build. Sidecar `.vhs.json` moved to Documents/VHSCam so recordings no longer fail on stop. Warnings only: no deobfuscation file, no native debug symbols. |
 | 2026-12-30 | 6 (0.2.0) | Internal | Picture upright and unstretched in portrait and landscape, ROTATE button, frame shape choice, look panel with presets, effect sliders and on-screen display options. |
+| 2026-12-30 | 7 (0.3.0) | Internal | Film, TV and early-digital looks, CLEAN no-effect mode, head-switch band at the bottom, app name removed from the camera view. |

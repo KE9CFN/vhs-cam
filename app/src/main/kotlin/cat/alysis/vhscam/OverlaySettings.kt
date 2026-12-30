@@ -42,6 +42,8 @@ data class OverlaySettings(
     val viewfinderMarks: Boolean = false,
     val caption: String = "",
     val color: OverlayColor = OverlayColor.ORANGE,
+    /** False hides everything printed on the picture without losing the choices above. */
+    val enabled: Boolean = true,
 ) {
     fun toMap(): Map<String, String> = mapOf(
         "cornerLabel" to cornerLabel.name,
@@ -53,6 +55,7 @@ data class OverlaySettings(
         "viewfinderMarks" to viewfinderMarks.toString(),
         "caption" to caption,
         "color" to color.name,
+        "enabled" to enabled.toString(),
     )
 
     companion object {
@@ -71,6 +74,7 @@ data class OverlaySettings(
                 viewfinderMarks = values["viewfinderMarks"]?.toBooleanStrictOrNull() ?: defaults.viewfinderMarks,
                 caption = (values["caption"] ?: "").take(MAX_CAPTION),
                 color = OverlayColor.entries.firstOrNull { it.name == values["color"] } ?: defaults.color,
+                enabled = values["enabled"]?.toBooleanStrictOrNull() ?: defaults.enabled,
             )
         }
     }

@@ -49,6 +49,10 @@ class MainActivity : AppCompatActivity() {
     private lateinit var glView: GLSurfaceView
     private lateinit var renderer: VhsRenderer
     private lateinit var recordButton: Button
+    private lateinit var cleanButton: Button
+    /** True shows and records the plain camera picture. Starts off every launch, on purpose. */
+    private var clean = false
+    private val hideStatus = Runnable { status.visibility = View.GONE }
     private lateinit var status: TextView
     private var preview: Preview? = null
     private var cameraSurface: Surface? = null
@@ -71,7 +75,7 @@ class MainActivity : AppCompatActivity() {
     private val ioExecutor = Executors.newSingleThreadExecutor()
 
     private val permissionRequest = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
-        if (hasPermissions()) bindCamera() else status.text = "Camera and microphone permissions are required"
+        if (hasPermissions()) bindCamera() else say("Camera and microphone permissions are required")
         requestCrashNotificationPermission()
     }
     private val notificationPermissionRequest = registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
@@ -112,15 +116,16 @@ class MainActivity : AppCompatActivity() {
         val shutter = barButton("PHOTO") { capturePhoto() }
         val rotate = barButton("ROTATE") { rotatePicture() }
         val effects = barButton("FX") { showPanel(true) }
+        cleanButton = barButton("CLEAN") { toggleClean() }
         status = TextView(this).apply {
-            text = versionLabel()
+            visibility = View.GONE
             setTextColor(orange)
             setBackgroundColor(Color.argb(150, 0, 0, 0))
             setPadding(20, 10, 20, 10)
         }
         controls = LinearLayout(this).apply {
             gravity = Gravity.CENTER
-            addView(rotate); addView(effects); addView(shutter); addView(recordButton)
+            addView(rotate); addView(effects); addView(cleanButton); addView(shutter); addView(recordButton)
         }
         panel = FrameLayout(this).apply {
             setBackgroundColor(Color.argb(170, 0, 0, 0))
@@ -147,14 +152,29 @@ class MainActivity : AppCompatActivity() {
         }
 
     private fun versionLabel(): String =
-        "VHS CAM  ${runCatching { packageManager.getPackageInfo(packageName, 0).versionName }.getOrNull() ?: ""}"
+        "VERSION ${runCatching { packageManager.getPackageInfo(packageName, 0).versionName }.getOrNull() ?: ""}"
+
+    /** Shows a short message over the picture, then clears it so nothing stays on top of the view. */
+    private fun say(message: String) {
+        status.removeCallbacks(hideStatus)
+        status.text = message
+        status.visibility = View.VISIBLE
+        status.postDelayed(hideStatus, STATUS_MILLIS)
+    }
+
+    private fun toggleClean() {
+        clean = !clean
+        renderer.setClean(clean)
+        cleanButton.setBackgroundColor(if (clean) Color.rgb(20, 130, 60) else Color.argb(210, 30, 30, 30))
+        say(if (clean) "CLEAN: plain full picture, no look, no text" else "LOOK BACK ON")
+    }
 
     /** Portrait: buttons along the bottom. Landscape: a column in the black bar at the right, clear of the picture. */
     private fun arrangeForOrientation() {
         val landscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
         val metrics = resources.displayMetrics
         controls.orientation = if (landscape) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
-        val weights = floatArrayOf(0.8f, 0.6f, 1f, 1.2f)
+        val weights = floatArrayOf(0.9f, 0.6f, 0.9f, 1f, 1.2f)
         for (index in 0 until controls.childCount) {
             controls.getChildAt(index).layoutParams = if (landscape) {
                 LinearLayout.LayoutParams(-1, 0, weights[index]).apply { setMargins(0, 5.dp, 0, 5.dp) }
@@ -165,10 +185,12 @@ class MainActivity : AppCompatActivity() {
         if (landscape) {
             controls.setPadding(8.dp, 12.dp, 16.dp, 12.dp)
             controls.layoutParams = FrameLayout.LayoutParams(120.dp, -1, Gravity.END)
+            glView.layoutParams = FrameLayout.LayoutParams(-1, -1).apply { marginEnd = 120.dp }
             panel.layoutParams = FrameLayout.LayoutParams((metrics.widthPixels * 0.46f).toInt(), -1, Gravity.END)
         } else {
             controls.setPadding(16.dp, 12.dp, 16.dp, 28.dp)
             controls.layoutParams = FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM)
+            glView.layoutParams = FrameLayout.LayoutParams(-1, -1)
             panel.layoutParams = FrameLayout.LayoutParams(-1, (metrics.heightPixels * 0.44f).toInt(), Gravity.BOTTOM)
         }
     }
@@ -216,7 +238,7 @@ class MainActivity : AppCompatActivity() {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(16.dp, 8.dp, 16.dp, 4.dp)
             addView(TextView(this@MainActivity).apply {
-                text = "TAPE LOOK"
+                text = "LOOK"
                 setTextColor(orange)
                 typeface = Typeface.MONOSPACE
                 textSize = 16f
@@ -236,17 +258,22 @@ class MainActivity : AppCompatActivity() {
         }
         addButton({ "TURN PICTURE: ${userRotation()}\u00B0" }) { rotatePicture() }
 
-        heading("PRESETS")
-        val presetRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        for (preset in LookPreset.ALL) {
-            val button = panelButton({ if (look == preset.look) "\u25B6 ${preset.name}" else preset.name }) { updateLook(preset.look) }
-            button.setPadding(14.dp, 0, 14.dp, 0)
-            presetRow.addView(button, LinearLayout.LayoutParams(-2, 44.dp).apply { marginEnd = 6.dp })
+        for (group in PresetGroup.entries) {
+            heading("${group.label} LOOKS")
+            val presetRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            for (preset in LookPreset.ALL.filter { it.group == group }) {
+                val button = panelButton({ if (look == preset.look) "\u25B6 ${preset.name}" else preset.name }) {
+                    updateLook(preset.look)
+                    applyPresetDisplay(preset.display)
+                }
+                button.setPadding(14.dp, 0, 14.dp, 0)
+                presetRow.addView(button, LinearLayout.LayoutParams(-2, 44.dp).apply { marginEnd = 6.dp })
+            }
+            column.addView(HorizontalScrollView(this).apply {
+                isHorizontalScrollBarEnabled = false
+                addView(presetRow)
+            })
         }
-        column.addView(HorizontalScrollView(this).apply {
-            isHorizontalScrollBarEnabled = false
-            addView(presetRow)
-        })
 
         heading("PICTURE")
         addButton({ "TONE: ${look.tone.label}" }) {
@@ -287,6 +314,10 @@ class MainActivity : AppCompatActivity() {
         }
 
         heading("ON-SCREEN DISPLAY")
+        addButton({ "TEXT ON PICTURE: ${onOff(overlay.enabled)}" }) {
+            prefs.edit().putBoolean(KEY_HIDDEN_BY_PRESET, false).apply()
+            updateOverlay(overlay.copy(enabled = !overlay.enabled))
+        }
         addButton({ "CORNER LABEL: ${overlay.cornerLabel.label}" }) {
             updateOverlay(overlay.copy(cornerLabel = CornerLabel.entries[(overlay.cornerLabel.ordinal + 1) % CornerLabel.entries.size]))
         }
@@ -310,9 +341,17 @@ class MainActivity : AppCompatActivity() {
 
         heading("START OVER")
         addButton({ "RESET LOOK AND DISPLAY" }) {
+            prefs.edit().putBoolean(KEY_HIDDEN_BY_PRESET, false).apply()
             updateLook(VhsParameters())
             updateOverlay(OverlaySettings())
         }
+        column.addView(TextView(this).apply {
+            text = versionLabel()
+            setTextColor(Color.GRAY)
+            typeface = Typeface.MONOSPACE
+            textSize = 11f
+            setPadding(0, 16.dp, 0, 0)
+        })
         return LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             addView(header)
@@ -340,6 +379,21 @@ class MainActivity : AppCompatActivity() {
                 refreshPanel()
             }
             .show()
+    }
+
+    /**
+     * Film and most digital cameras printed nothing on the picture, so their presets hide the text. A tape
+     * preset brings it back only if a preset hid it; text the user turned off by hand stays off.
+     */
+    private fun applyPresetDisplay(display: Boolean) {
+        val hiddenByPreset = prefs.getBoolean(KEY_HIDDEN_BY_PRESET, false)
+        if (!display && overlay.enabled) {
+            prefs.edit().putBoolean(KEY_HIDDEN_BY_PRESET, true).apply()
+            updateOverlay(overlay.copy(enabled = false))
+        } else if (display && hiddenByPreset) {
+            prefs.edit().putBoolean(KEY_HIDDEN_BY_PRESET, false).apply()
+            updateOverlay(overlay.copy(enabled = true))
+        }
     }
 
     private fun updateLook(value: VhsParameters) {
@@ -371,7 +425,7 @@ class MainActivity : AppCompatActivity() {
         val turned = (userRotation() + 90) % 360
         prefs.edit().putInt(PREFIX_ROTATE + displayDegrees(), turned).apply()
         applyOrientation()
-        status.text = "PICTURE TURNED $turned\u00B0"
+        say("PICTURE TURNED $turned\u00B0")
     }
 
     private fun bindCamera() {
@@ -393,9 +447,8 @@ class MainActivity : AppCompatActivity() {
                         }
                     }
                 provider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, preview)
-                status.text = versionLabel()
             }.onFailure { error ->
-                status.text = "Camera unavailable"
+                say("Camera unavailable")
                 Toast.makeText(this, error.message ?: "Could not start camera", Toast.LENGTH_LONG).show()
             }
         }, ContextCompat.getMainExecutor(this))
@@ -407,7 +460,7 @@ class MainActivity : AppCompatActivity() {
             recording = null
             requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
             recordButton.isEnabled = false
-            status.text = "Finishing clean recording…"
+            say("Finishing recording…")
             glView.queueEvent {
                 renderer.setRecording(null)
                 active.releaseGl()
@@ -424,10 +477,10 @@ class MainActivity : AppCompatActivity() {
                 recordButton.isEnabled = true
                 recordButton.text = "●  REC"
                 result.onSuccess {
-                    status.text = "Saved clean MP4 + audio settings"
+                    say("Saved MP4 + audio settings")
                     showExportDialog(it)
                 }.onFailure {
-                    status.text = "Recording failed"
+                    say("Recording failed")
                     Toast.makeText(this, it.message ?: "Recording failed", Toast.LENGTH_LONG).show()
                 }
             }
@@ -441,7 +494,7 @@ class MainActivity : AppCompatActivity() {
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LOCKED
         glView.queueEvent { renderer.setRecording(engine) }
         recordButton.text = "■  STOP"
-        status.text = "REC — clean microphone track"
+        say(if (clean) "REC, plain picture" else "REC")
     }
 
     private fun showExportDialog(recording: RecordingResult) {
@@ -471,12 +524,12 @@ class MainActivity : AppCompatActivity() {
                     Toast.makeText(this, "Invalid audio values", Toast.LENGTH_LONG).show()
                     return@setPositiveButton
                 }
-                status.text = "Exporting VHS audio…"
+                say("Exporting VHS audio…")
                 AudioExportEngine.export(this, recording, parameters) { result ->
                     runOnUiThread {
-                        result.onSuccess { status.text = "Processed copy saved to Movies/VHSCam" }
+                        result.onSuccess { say("Processed copy saved to Movies/VHSCam") }
                             .onFailure {
-                                status.text = "Export failed"
+                                say("Export failed")
                                 Toast.makeText(this, it.message ?: "Export failed", Toast.LENGTH_LONG).show()
                             }
                     }
@@ -491,15 +544,15 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun capturePhoto() {
-        status.text = "Capturing…"
+        say("Capturing…")
         renderer.requestPhoto { bitmap ->
             ioExecutor.execute {
                 val result = runCatching { savePhoto(bitmap) }
                 bitmap.recycle()
                 runOnUiThread {
-                    result.onSuccess { status.text = "Photo saved to Pictures/VHSCam" }
+                    result.onSuccess { say("Photo saved to Pictures/VHSCam") }
                         .onFailure {
-                            status.text = "Photo failed"
+                            say("Photo failed")
                             Toast.makeText(this, it.message ?: "Photo failed", Toast.LENGTH_LONG).show()
                         }
                 }
@@ -584,9 +637,11 @@ class MainActivity : AppCompatActivity() {
 
     private companion object {
         const val SLIDER_STEPS = 1000
+        const val STATUS_MILLIS = 4000L
         const val PREFIX_LOOK = "look."
         const val PREFIX_OVERLAY = "overlay."
         const val PREFIX_ROTATE = "rotate."
         const val KEY_FRAME_MODE = "frameMode"
+        const val KEY_HIDDEN_BY_PRESET = "displayHiddenByPreset"
     }
 }
