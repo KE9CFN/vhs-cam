@@ -22,8 +22,12 @@ class RecordingEngine(
     private val context: Context,
     private val baseName: String,
     private val audioParameters: VhsAudioParameters,
+    /** True records an upright 1080x1920 file with the 3:4 frame in it; false the usual 1920x1080. */
+    val tall: Boolean,
     private val onFinished: (Result<RecordingResult>) -> Unit,
 ) {
+    val videoWidth = if (tall) VIDEO_HEIGHT else VIDEO_WIDTH
+    val videoHeight = if (tall) VIDEO_WIDTH else VIDEO_HEIGHT
     private val resolver = context.contentResolver
     private val videoCodec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
     private val audioCodec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)
@@ -39,7 +43,7 @@ class RecordingEngine(
     private var audioSamples = 0L
 
     fun start() {
-        val videoFormat = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, VIDEO_WIDTH, VIDEO_HEIGHT).apply {
+        val videoFormat = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, videoWidth, videoHeight).apply {
             setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
             setInteger(MediaFormat.KEY_BIT_RATE, 12_000_000)
             setInteger(MediaFormat.KEY_FRAME_RATE, 30)

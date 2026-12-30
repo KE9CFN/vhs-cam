@@ -29,15 +29,17 @@ app/build/outputs/apk/release/vhs-cam-0.1.0-signed.apk
 
 ## Use
 
+- **ROTATE** turns the picture a quarter turn at a time. The choice is remembered separately for each way of holding the phone.
+- **FX** opens the look panel: frame shape (auto, wide 4:3, tall 3:4), nine preset looks, a slider for every picture effect, picture tone (colour, B&W, nightshot, sepia, cold) and the on-screen display (corner label, date stamp and style, throwback year, tape counter, battery icon, viewfinder marks, title text, text colour). Everything is saved and is burned into photos and recordings.
 - **PHOTO** captures the currently visible processed frame.
 - **● REC** starts an MP4 with processed video and clean audio; **■ STOP** finalizes it.
 - After finalization, adjust audio values and choose **EXPORT** for a processed-audio copy, or **Keep clean** to retain only the original. The JSON sidecar remains editable and documents the defaults used by the dialog.
 
-The app intentionally records at 1080p. Actual frame rate and codec profile depend on the device camera and hardware encoder; the Galaxy Z Fold target is 30 fps or better.
+The app intentionally records at 1080p: 1920x1080 with the wide frame, 1080x1920 with the tall frame. The camera picture is cropped to fill the frame, never stretched. Actual frame rate and codec profile depend on the device camera and hardware encoder; the Galaxy Z Fold target is 30 fps or better.
 
 ## Effect parameters
 
-All real-time picture controls live in the single `VhsParameters` Kotlin data class.
+All real-time picture controls live in the single `VhsParameters` Kotlin data class; `LookControl` lists the slider ranges and `LookPreset` the presets. The first nine are the original look. The rest default to off: `glitchRate`, `saturation`, `warmth`, `fade`, `scanlines`, `trackingBar`, `dropouts`, `wobble`, `ghost`, `crtCurve` and `tone`.
 
 | Parameter | Default | Meaning |
 |---|---:|---|

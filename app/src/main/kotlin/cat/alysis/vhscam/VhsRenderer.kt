@@ -9,6 +9,7 @@ import android.opengl.GLES11Ext
 import android.opengl.GLES30
 import android.opengl.GLSurfaceView
 import android.opengl.Matrix
+import android.os.BatteryManager
 import android.util.Log
 import android.view.Surface
 import android.widget.Toast
@@ -22,7 +23,6 @@ import javax.microedition.khronos.opengles.GL10
 
 class VhsRenderer(
     private val view: GLSurfaceView,
-    private val parameters: VhsParameters = VhsParameters(),
     private val onCameraSurface: (Surface, Int, Int) -> Unit,
 ) : GLSurfaceView.Renderer, SurfaceTexture.OnFrameAvailableListener {
     private var program = 0
@@ -34,9 +34,15 @@ class VhsRenderer(
     private var glReady = false
     private val textureMatrix = FloatArray(16).also { Matrix.setIdentityM(it, 0) }
     private val orientedTextureMatrix = FloatArray(16)
-    private val orientationMatrix = FloatArray(16)
-    @Volatile private var cameraRotationDegrees = 0
-    @Volatile private var mirrorCamera = false
+    private val uniforms = HashMap<String, Int>()
+    @Volatile private var look = VhsParameters()
+    @Volatile private var overlay = OverlaySettings()
+    @Volatile private var overlayDirty = true
+    /** Published as one value so a frame never mixes an old turn with a new frame shape. */
+    private class Orientation(val naturalAspect: Float, val displayDegrees: Int, val userDegrees: Int, val mode: FrameMode)
+    @Volatile private var orientation = Orientation(CAMERA_HEIGHT.toFloat() / CAMERA_WIDTH, 0, 0, FrameMode.AUTO)
+    private var overlayTall = false
+    private var recordingStartNs = 0L
     private var frameAvailable = false
     private var startNs = 0L
     private var outputWidth = 1
@@ -92,50 +98,67 @@ class VhsRenderer(
             }
         }
         val elapsed = (System.nanoTime() - startNs) / 1_000_000_000f
-        updateOverlayIfNeeded(elapsed)
-        render(outputWidth, outputHeight, elapsed)
+        val engine = recordingEngine
+        // While a recording runs, the frame keeps the shape it started with.
+        val held = orientation
+        val tall = engine?.tall ?: FrameGeometry.isTall(held.mode, outputWidth, outputHeight)
+        updateOverlayIfNeeded(elapsed, tall)
+        render(outputWidth, outputHeight, elapsed, tall, held)
         photoCallback?.let { callback ->
             photoCallback = null
             callback(readCurrentFrame())
         }
         val timestampNs = cameraSurfaceTexture?.timestamp ?: System.nanoTime()
-        recordingEngine?.renderVideoFrame(timestampNs) {
-            render(RecordingEngine.VIDEO_WIDTH, RecordingEngine.VIDEO_HEIGHT, elapsed)
+        engine?.renderVideoFrame(timestampNs) {
+            render(engine.videoWidth, engine.videoHeight, elapsed, tall, held)
         }
     }
 
-    private fun render(width: Int, height: Int, time: Float) {
+    private fun uniform(name: String): Int = uniforms.getOrPut(name) { GLES30.glGetUniformLocation(program, name) }
+
+    private fun set(name: String, value: Float) = GLES30.glUniform1f(uniform(name), value)
+
+    private fun render(width: Int, height: Int, time: Float, tall: Boolean, held: Orientation) {
+        val parameters = look
         GLES30.glViewport(0, 0, width, height)
         GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
         GLES30.glUseProgram(program)
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
         GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, cameraTexture)
-        GLES30.glUniform1i(GLES30.glGetUniformLocation(program, "uCamera"), 0)
+        GLES30.glUniform1i(uniform("uCamera"), 0)
         GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, overlayTexture)
-        GLES30.glUniform1i(GLES30.glGetUniformLocation(program, "uOverlay"), 1)
-        val rotationDegrees = cameraRotationDegrees
-        Matrix.setIdentityM(orientationMatrix, 0)
-        Matrix.translateM(orientationMatrix, 0, 0.5f, 0.5f, 0f)
-        if (mirrorCamera) Matrix.scaleM(orientationMatrix, 0, -1f, 1f, 1f)
-        Matrix.rotateM(orientationMatrix, 0, rotationDegrees.toFloat(), 0f, 0f, 1f)
-        Matrix.translateM(orientationMatrix, 0, -0.5f, -0.5f, 0f)
-        Matrix.multiplyMM(orientedTextureMatrix, 0, textureMatrix, 0, orientationMatrix, 0)
-        GLES30.glUniformMatrix4fv(GLES30.glGetUniformLocation(program, "uTexMatrix"), 1, false, orientedTextureMatrix, 0)
-        GLES30.glUniform1f(GLES30.glGetUniformLocation(program, "uTime"), time)
-        GLES30.glUniform1f(
-            GLES30.glGetUniformLocation(program, "uAspect"),
-            if (rotationDegrees % 180 == 0) width.toFloat() / height else height.toFloat() / width,
-        )
-        GLES30.glUniform1f(GLES30.glGetUniformLocation(program, "uLumaBlur"), parameters.lumaBlurPixels / CAMERA_WIDTH)
-        GLES30.glUniform1f(GLES30.glGetUniformLocation(program, "uChromaBleed"), parameters.chromaBleedPixels / CAMERA_WIDTH)
-        GLES30.glUniform1f(GLES30.glGetUniformLocation(program, "uColorNoise"), parameters.colorNoise)
-        GLES30.glUniform1f(GLES30.glGetUniformLocation(program, "uHeadHeight"), parameters.headSwitchHeight)
-        GLES30.glUniform1f(GLES30.glGetUniformLocation(program, "uHeadStrength"), parameters.headSwitchStrength)
-        GLES30.glUniform1f(GLES30.glGetUniformLocation(program, "uJitter"), parameters.verticalJitter)
-        GLES30.glUniform1f(GLES30.glGetUniformLocation(program, "uTear"), parameters.lineTearStrength)
-        GLES30.glUniform1f(GLES30.glGetUniformLocation(program, "uGrain"), parameters.grain)
-        GLES30.glUniform1f(GLES30.glGetUniformLocation(program, "uVignette"), parameters.vignette)
+        GLES30.glUniform1i(uniform("uOverlay"), 1)
+        val frameAspect = if (tall) FrameGeometry.TALL_ASPECT else FrameGeometry.WIDE_ASPECT
+        val turns = FrameGeometry.quarterTurns(held.displayDegrees, held.userDegrees)
+        val (cropX, cropY) = FrameGeometry.cropFractions(held.naturalAspect, turns, frameAspect)
+        Matrix.multiplyMM(orientedTextureMatrix, 0, textureMatrix, 0, FrameGeometry.textureMatrix(turns, cropX, cropY), 0)
+        GLES30.glUniformMatrix4fv(uniform("uTexMatrix"), 1, false, orientedTextureMatrix, 0)
+        set("uTime", time)
+        set("uAspect", width.toFloat() / height)
+        set("uTarget", frameAspect)
+        set("uLumaBlur", parameters.lumaBlurPixels / CAMERA_WIDTH)
+        set("uChromaBleed", parameters.chromaBleedPixels / CAMERA_WIDTH)
+        set("uColorNoise", parameters.colorNoise)
+        set("uHeadHeight", parameters.headSwitchHeight)
+        set("uHeadStrength", parameters.headSwitchStrength)
+        set("uJitter", parameters.verticalJitter)
+        set("uTear", parameters.lineTearStrength)
+        set("uGrain", parameters.grain)
+        set("uVignette", parameters.vignette)
+        set("uGlitch", parameters.glitchRate)
+        set("uSat", parameters.saturation)
+        set("uWarm", parameters.warmth)
+        set("uFade", parameters.fade)
+        set("uScan", parameters.scanlines)
+        set("uScanCount", if (tall) 320f else 240f)
+        set("uTrack", parameters.trackingBar)
+        set("uDropout", parameters.dropouts)
+        set("uWobble", parameters.wobble)
+        set("uGhost", parameters.ghost)
+        set("uCurve", parameters.crtCurve)
+        set("uMono", if (parameters.tone == Tone.COLOR) 0f else 1f)
+        GLES30.glUniform3f(uniform("uTint"), parameters.tone.red, parameters.tone.green, parameters.tone.blue)
         if (positionBuffer != 0) {
             GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, positionBuffer)
             GLES30.glEnableVertexAttribArray(positionAttribute)
@@ -148,23 +171,73 @@ class VhsRenderer(
         }
     }
 
-    private fun updateOverlayIfNeeded(elapsed: Float) {
+    private fun updateOverlayIfNeeded(elapsed: Float, tall: Boolean) {
         val second = elapsed.toLong()
-        if (second == overlaySecond) return
+        if (second == overlaySecond && tall == overlayTall && !overlayDirty) return
         overlaySecond = second
-        val bitmap = Bitmap.createBitmap(1024, 768, Bitmap.Config.ARGB_8888)
+        overlayTall = tall
+        overlayDirty = false
+        val settings = overlay
+        val width = if (tall) 768 else 1024
+        val height = if (tall) 1024 else 768
+        val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bitmap)
+        val ink = Color.rgb(Color.red(settings.color.rgb), Color.green(settings.color.rgb), Color.blue(settings.color.rgb))
         val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.rgb(255, 106, 0)
+            color = ink
             typeface = android.graphics.Typeface.MONOSPACE
             textSize = 42f
             isFakeBoldText = true
             setShadowLayer(2f, 2f, 2f, Color.BLACK)
         }
-        val date = SimpleDateFormat("dd MM yyyy  HH:mm:ss", Locale.US).format(Date())
-        canvas.drawText(date, 52f, 700f, paint)
-        canvas.drawText("PLAY ▶", 52f, 72f, paint)
-        if (isRecording && second % 2L == 0L) canvas.drawText("REC ●", 820f, 72f, paint)
+        val left = 52f
+        val right = width - 52f
+        val bottomLine = height - 68f
+        val upperLine = bottomLine - 54f
+        if (settings.dateStamp) {
+            val lines = OverlayText.dateLines(Date(), settings.dateStyle, settings.throwbackYear)
+            lines.forEachIndexed { index, line ->
+                canvas.drawText(line, left, bottomLine - 54f * (lines.size - 1 - index), paint)
+            }
+        }
+        if (settings.cornerLabel != CornerLabel.OFF) canvas.drawText(settings.cornerLabel.text, left, 72f, paint)
+        if (isRecording && second % 2L == 0L) canvas.drawText("REC \u25CF", width - 204f, 72f, paint)
+        if (settings.caption.isNotBlank()) canvas.drawText(settings.caption.uppercase(Locale.US), left, 128f, paint)
+        if (settings.tapeCounter) {
+            val seconds = if (isRecording) (System.nanoTime() - recordingStartNs) / 1_000_000_000L else 0L
+            paint.textAlign = Paint.Align.RIGHT
+            canvas.drawText(OverlayText.counter(seconds), right, upperLine, paint)
+            paint.textAlign = Paint.Align.LEFT
+        }
+        val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = ink
+            style = Paint.Style.STROKE
+            strokeWidth = 4f
+            setShadowLayer(2f, 2f, 2f, Color.BLACK)
+        }
+        if (settings.battery) {
+            val x = width - 294f
+            canvas.drawRect(x, 42f, x + 62f, 72f, stroke)
+            canvas.drawRect(x + 62f, 51f, x + 68f, 63f, paint)
+            val level = runCatching {
+                view.context.getSystemService(BatteryManager::class.java)
+                    .getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
+            }.getOrDefault(100)
+            val bars = ((level + 24) / 25).coerceIn(0, 4)
+            for (bar in 0 until bars) canvas.drawRect(x + 6f + bar * 13f, 48f, x + 16f + bar * 13f, 66f, paint)
+        }
+        if (settings.viewfinderMarks) {
+            val inset = 22f
+            val arm = 70f
+            for ((cx, dx) in listOf(inset to 1f, width - inset to -1f)) {
+                for ((cy, dy) in listOf(inset to 1f, height - inset to -1f)) {
+                    canvas.drawLine(cx, cy, cx + dx * arm, cy, stroke)
+                    canvas.drawLine(cx, cy, cx, cy + dy * arm, stroke)
+                }
+            }
+            canvas.drawLine(width / 2f - 26f, height / 2f, width / 2f + 26f, height / 2f, stroke)
+            canvas.drawLine(width / 2f, height / 2f - 26f, width / 2f, height / 2f + 26f, stroke)
+        }
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, overlayTexture)
         android.opengl.GLUtils.texImage2D(GLES30.GL_TEXTURE_2D, 0, bitmap, 0)
         bitmap.recycle()
@@ -178,12 +251,32 @@ class VhsRenderer(
     fun setRecording(engine: RecordingEngine?) {
         recordingEngine = engine
         isRecording = engine != null
-        overlaySecond = -1
+        if (engine != null) recordingStartNs = System.nanoTime()
+        overlayDirty = true
     }
 
-    fun setCameraTransform(rotationDegrees: Int, mirror: Boolean) {
-        cameraRotationDegrees = ((rotationDegrees % 360) + 360) % 360
-        mirrorCamera = mirror
+    fun setLook(value: VhsParameters) {
+        look = value
+        view.requestRender()
+    }
+
+    fun setOverlay(value: OverlaySettings) {
+        overlay = value
+        overlayDirty = true
+        view.requestRender()
+    }
+
+    /**
+     * [sensorOrientationDegrees] is the camera's mounting angle, [displayRotationDegrees] how far the screen
+     * is turned from the phone's natural hold, [userRotationDegrees] the extra turn chosen with ROTATE.
+     */
+    fun setOrientation(sensorOrientationDegrees: Int, displayRotationDegrees: Int, userRotationDegrees: Int, mode: FrameMode) {
+        val naturalAspect = if (sensorOrientationDegrees % 180 == 0) {
+            CAMERA_WIDTH.toFloat() / CAMERA_HEIGHT
+        } else {
+            CAMERA_HEIGHT.toFloat() / CAMERA_WIDTH
+        }
+        orientation = Orientation(naturalAspect, displayRotationDegrees, userRotationDegrees, mode)
         view.requestRender()
     }
 
@@ -222,6 +315,7 @@ class VhsRenderer(
             GLES30.glDeleteTextures(2, intArrayOf(cameraTexture, overlayTexture), 0)
         }
         if (program != 0) GLES30.glDeleteProgram(program)
+        uniforms.clear()
         positionBuffer = 0
         positionAttribute = -1
         cameraTexture = 0
@@ -363,30 +457,46 @@ varying vec2 vUv;
 uniform samplerExternalOES uCamera;
 uniform sampler2D uOverlay;
 uniform mat4 uTexMatrix;
-uniform float uTime,uAspect,uLumaBlur,uChromaBleed,uColorNoise,uHeadHeight,uHeadStrength,uJitter,uTear,uGrain,uVignette;
+uniform vec3 uTint;
+uniform float uTime,uAspect,uTarget,uLumaBlur,uChromaBleed,uColorNoise,uHeadHeight,uHeadStrength,uJitter,uTear,uGrain,uVignette;
+uniform float uGlitch,uSat,uWarm,uFade,uScan,uScanCount,uTrack,uDropout,uWobble,uGhost,uCurve,uMono;
 float hash(vec2 p){ return fract(sin(dot(p,vec2(127.1,311.7))+uTime*41.3)*43758.5453); }
 vec3 rgb2yiq(vec3 c){ return mat3(.299,.596,.211,.587,-.274,-.523,.114,-.322,.312)*c; }
 vec3 yiq2rgb(vec3 c){ return mat3(1.,1.,1.,.956,-.272,-1.106,.621,-.647,1.703)*c; }
 vec3 sampleCamera(vec2 uv){ return VHS_TEXTURE(uCamera,(uTexMatrix*vec4(uv,0.,1.)).xy).rgb; }
 void main(){
-  const float target=1.3333333;
   vec2 uv=vUv; bool bars=false;
-  if(uAspect>target){ float w=target/uAspect; bars=abs(uv.x-.5)>.5*w; uv.x=(uv.x-(.5-.5*w))/w; }
-  else { float h=uAspect/target; bars=abs(uv.y-.5)>.5*h; uv.y=(uv.y-(.5-.5*h))/h; }
+  if(uAspect>uTarget){ float w=uTarget/uAspect; bars=abs(uv.x-.5)>.5*w; uv.x=(uv.x-(.5-.5*w))/w; }
+  else { float h=uAspect/uTarget; bars=abs(uv.y-.5)>.5*h; uv.y=(uv.y-(.5-.5*h))/h; }
   if(bars){ VHS_OUTPUT=vec4(0.,0.,0.,1.); return; }
-  float line=floor(uv.y*1080.); float event=step(.965,hash(vec2(floor(uTime*3.),17.)));
+  vec2 cc=uv-.5; uv=.5+cc*(1.+uCurve*dot(cc,cc));
+  if(uv.x<0.||uv.x>1.||uv.y<0.||uv.y>1.){ VHS_OUTPUT=vec4(0.,0.,0.,1.); return; }
+  float line=floor(uv.y*1080.); float event=step(1.-uGlitch,hash(vec2(floor(uTime*3.),17.)));
   float tearBand=smoothstep(.018,0.,abs(uv.y-hash(vec2(floor(uTime*3.),9.))));
   uv.y=fract(uv.y+sin(uTime*47.)*uJitter*event);
   uv.x+=tearBand*uTear*event*sin(line*.31+uTime*13.);
+  uv.x+=uWobble*sin(uv.y*38.+uTime*5.)*(.6+.4*sin(uTime*1.7));
+  float track=uTrack*(1.-smoothstep(0.,.07,abs(uv.y-fract(uTime*.11))));
+  float lineNoise=hash(vec2(line,floor(uTime*60.)));
+  uv.x+=track*.05*(lineNoise-.5);
   float head=smoothstep(1.-uHeadHeight,1.,uv.y);
   uv.x+=head*uHeadStrength*sin(uv.y*180.+uTime*28.);
   vec3 center=sampleCamera(uv); vec3 left=sampleCamera(uv-vec2(uLumaBlur,0.)); vec3 right=sampleCamera(uv+vec2(uLumaBlur,0.));
   float y=(rgb2yiq(left).x+2.*rgb2yiq(center).x+rgb2yiq(right).x)*.25;
+  if(uGhost>0.){ y=mix(y,rgb2yiq(sampleCamera(uv-vec2(.035,0.))).x,uGhost*.5); }
   vec3 c1=rgb2yiq(sampleCamera(uv-vec2(uChromaBleed,0.))); vec3 c2=rgb2yiq(sampleCamera(uv+vec2(uChromaBleed,0.)));
   float n=hash(vec2(line,floor(uTime*30.)))-.5;
-  vec3 color=yiq2rgb(vec3(y,(c1.y+c2.y)*.5+n*uColorNoise,(c1.z+c2.z)*.5-n*uColorNoise));
+  vec3 color=yiq2rgb(vec3(y,(c1.y+c2.y)*.5*uSat+n*uColorNoise+uWarm*.07,(c1.z+c2.z)*.5*uSat-n*uColorNoise));
+  color=mix(color,vec3(.52,.5,.55),uFade);
+  color=mix(color,dot(color,vec3(.299,.587,.114))*uTint,uMono);
   color+=(hash(gl_FragCoord.xy+uTime)-.5)*uGrain;
   color-=head*.08*(.5+.5*sin(line*2.1+uTime*31.));
+  color=mix(color,vec3(hash(vec2(floor(uv.x*220.),line))),track*.65);
+  float streakLine=floor(line*.5);
+  float streakStart=hash(vec2(streakLine,7.));
+  float streak=step(1.-uDropout*.02,hash(vec2(streakLine,3.)))*step(streakStart,uv.x)*step(uv.x,streakStart+.06+.2*hash(vec2(streakLine,5.)));
+  color=mix(color,vec3(1.),streak*.85);
+  color*=1.-uScan*(.5+.5*sin(uv.y*uScanCount*6.2831853));
   vec2 q=uv*(1.-uv.yx); color*=1.-uVignette*(1.-16.*q.x*q.y);
   vec4 osd=VHS_TEXTURE(uOverlay,vec2(uv.x,1.-uv.y)); color=mix(color,osd.rgb,osd.a);
   VHS_OUTPUT=vec4(clamp(color,0.,1.),1.);
