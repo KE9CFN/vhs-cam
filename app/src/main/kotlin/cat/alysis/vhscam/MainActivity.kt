@@ -102,6 +102,7 @@ class MainActivity : AppCompatActivity() {
     private fun buildContent(): View {
         glView = GLSurfaceView(this).apply {
             setEGLContextClientVersion(3)
+            setEGLConfigChooser(RecordableConfigChooser())
             preserveEGLContextOnPause = true
         }
         renderer = VhsRenderer(glView) { surface, _, _ ->
@@ -472,16 +473,27 @@ class MainActivity : AppCompatActivity() {
     private fun startRecording() {
         val baseName = "VHS_${SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())}"
         val tall = FrameGeometry.isTall(frameMode, glView.width, glView.height)
-        val engine = RecordingEngine(this, baseName, VhsAudioParameters(), tall) { result ->
+        lateinit var engine: RecordingEngine
+        engine = RecordingEngine(this, baseName, VhsAudioParameters(), tall) { result ->
             runOnUiThread {
+                // A recording that ended by itself (it failed) still has to be let go of here.
+                if (recording === engine) {
+                    recording = null
+                    requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
+                    glView.queueEvent {
+                        renderer.setRecording(null)
+                        engine.releaseGl()
+                    }
+                }
                 recordButton.isEnabled = true
                 recordButton.text = "●  REC"
                 result.onSuccess {
-                    say("Saved MP4 + audio settings")
+                    say(if (it.sidecarUri != null) "Saved MP4 + audio settings" else "Saved MP4")
                     showExportDialog(it)
                 }.onFailure {
-                    say("Recording failed")
-                    Toast.makeText(this, it.message ?: "Recording failed", Toast.LENGTH_LONG).show()
+                    val reason = it.message ?: it.javaClass.simpleName
+                    say("Recording failed: $reason")
+                    Toast.makeText(this, "Recording failed: $reason", Toast.LENGTH_LONG).show()
                 }
             }
         }

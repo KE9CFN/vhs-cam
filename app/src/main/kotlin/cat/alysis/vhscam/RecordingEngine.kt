@@ -41,6 +41,10 @@ class RecordingEngine(
     private var audioTrack = -1
     private var muxerStarted = false
     private var audioSamples = 0L
+    /** Why the recording was cut short, if it was. Reported once the encoders have shut down. */
+    @Volatile private var failure: Throwable? = null
+    /** The microphone thread has ended without sending its end-of-stream marker. */
+    @Volatile private var audioEnded = false
 
     fun start() {
         val videoFormat = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, videoWidth, videoHeight).apply {
@@ -87,6 +91,7 @@ class RecordingEngine(
         Thread(::drainCodecs, "vhs-codec-drain").start()
     }
 
+    /** Draws one frame into the encoder. Throws if the encoder surface can't be used; the caller then calls [abort]. */
     fun renderVideoFrame(timestampNs: Long, draw: () -> Unit) {
         if (!running.get()) return
         if (encoderEglSurface == EGL14.EGL_NO_SURFACE) createEncoderEglSurface()
@@ -94,28 +99,40 @@ class RecordingEngine(
         val drawSurface = EGL14.eglGetCurrentSurface(EGL14.EGL_DRAW)
         val readSurface = EGL14.eglGetCurrentSurface(EGL14.EGL_READ)
         val context = EGL14.eglGetCurrentContext()
-        check(EGL14.eglMakeCurrent(display, encoderEglSurface, encoderEglSurface, context))
-        draw()
-        EGLExt.eglPresentationTimeANDROID(display, encoderEglSurface, timestampNs)
-        EGL14.eglSwapBuffers(display, encoderEglSurface)
-        check(EGL14.eglMakeCurrent(display, drawSurface, readSurface, context))
+        check(EGL14.eglMakeCurrent(display, encoderEglSurface, encoderEglSurface, context)) {
+            "Could not draw into the video encoder (EGL error 0x${Integer.toHexString(EGL14.eglGetError())})"
+        }
+        try {
+            draw()
+            EGLExt.eglPresentationTimeANDROID(display, encoderEglSurface, timestampNs)
+            EGL14.eglSwapBuffers(display, encoderEglSurface)
+        } finally {
+            // Whatever happened, the screen gets its own surface back.
+            EGL14.eglMakeCurrent(display, drawSurface, readSurface, context)
+        }
     }
 
+    /**
+     * The encoder surface must use the very EGL config the GL context was made with. Picking a second
+     * config by description can return a different one (10-bit colour on newer phones, say), and drawing
+     * into a surface whose config doesn't match the context fails.
+     */
     private fun createEncoderEglSurface() {
         val display = EGL14.eglGetCurrentDisplay()
+        val configId = IntArray(1)
+        check(EGL14.eglQueryContext(display, EGL14.eglGetCurrentContext(), EGL14.EGL_CONFIG_ID, configId, 0)) {
+            "Could not read the GL context's config"
+        }
         val configs = arrayOfNulls<android.opengl.EGLConfig>(1)
         val count = IntArray(1)
-        val attrs = intArrayOf(
-            EGL14.EGL_RENDERABLE_TYPE, 0x0040,
-            EGL14.EGL_RED_SIZE, 8,
-            EGL14.EGL_GREEN_SIZE, 8,
-            EGL14.EGL_BLUE_SIZE, 8,
-            0x3142, 1, // EGL_RECORDABLE_ANDROID
-            EGL14.EGL_NONE,
-        )
-        check(EGL14.eglChooseConfig(display, attrs, 0, configs, 0, 1, count, 0) && count[0] > 0)
+        val attrs = intArrayOf(EGL14.EGL_CONFIG_ID, configId[0], EGL14.EGL_NONE)
+        check(EGL14.eglChooseConfig(display, attrs, 0, configs, 0, 1, count, 0) && count[0] > 0) {
+            "Could not find the GL context's config"
+        }
         encoderEglSurface = EGL14.eglCreateWindowSurface(display, configs[0], inputSurface, intArrayOf(EGL14.EGL_NONE), 0)
-        check(encoderEglSurface != EGL14.EGL_NO_SURFACE) { "Could not create encoder EGL surface" }
+        check(encoderEglSurface != EGL14.EGL_NO_SURFACE) {
+            "Could not create the video encoder surface (EGL error 0x${Integer.toHexString(EGL14.eglGetError())})"
+        }
     }
 
     fun releaseGl() {
@@ -127,19 +144,33 @@ class RecordingEngine(
 
     fun stop() {
         if (!running.compareAndSet(true, false)) return
-        audioRecord.stop()
-        videoCodec.signalEndOfInputStream()
+        runCatching { audioRecord.stop() }
+        runCatching { videoCodec.signalEndOfInputStream() }
+    }
+
+    /** Ends the recording because of [error]. The file is discarded and [onFinished] reports the failure. */
+    fun abort(error: Throwable) {
+        if (failure == null) failure = error
+        stop()
     }
 
     private fun feedAudio() {
-        val bytes = ByteArray(8_192)
-        while (running.get()) {
-            val read = audioRecord.read(bytes, 0, bytes.size, AudioRecord.READ_BLOCKING)
-            if (read <= 0) continue
-            queueAudio(bytes, read, false)
+        try {
+            val bytes = ByteArray(8_192)
+            while (running.get()) {
+                val read = audioRecord.read(bytes, 0, bytes.size, AudioRecord.READ_BLOCKING)
+                if (read < 0) error("Microphone stopped working (error $read)")
+                if (read == 0) continue
+                queueAudio(bytes, read, false)
+            }
+            queueAudio(ByteArray(0), 0, true)
+        } catch (error: Throwable) {
+            // Nothing may escape this thread: an uncaught error here would close the whole app.
+            audioEnded = true
+            abort(error)
+        } finally {
+            runCatching { audioRecord.release() }
         }
-        queueAudio(ByteArray(0), 0, true)
-        audioRecord.release()
     }
 
     private fun queueAudio(bytes: ByteArray, count: Int, eos: Boolean) {
@@ -164,14 +195,19 @@ class RecordingEngine(
         try {
             while (!videoDone || !audioDone) {
                 if (!videoDone) videoDone = drainOne(videoCodec, true, videoInfo)
-                if (!audioDone) audioDone = drainOne(audioCodec, false, audioInfo)
+                if (!audioDone) audioDone = audioEnded || drainOne(audioCodec, false, audioInfo)
                 if (running.get()) Thread.sleep(2)
             }
-            finishOutput()
+            failure?.let { throw it }
+            check(muxerStarted) { "Nothing was recorded" }
         } catch (error: Throwable) {
+            running.set(false)
             cleanup(false)
-            onFinished(Result.failure(error))
+            onFinished(Result.failure(failure ?: error))
+            return
         }
+        val result = runCatching { finishOutput() }
+        onFinished(result)
     }
 
     private fun drainOne(codec: MediaCodec, video: Boolean, info: MediaCodec.BufferInfo): Boolean {
@@ -198,23 +234,24 @@ class RecordingEngine(
         return false
     }
 
-    private fun finishOutput() {
+    private fun finishOutput(): RecordingResult {
         cleanup(true)
         val uri = checkNotNull(outputUri)
         resolver.update(uri, ContentValues().apply { put(MediaStore.Video.Media.IS_PENDING, 0) }, null, null)
-        val sidecar = MediaSidecar.write(context, baseName, audioParameters)
-        onFinished(Result.success(RecordingResult(uri, sidecar, baseName, audioParameters)))
+        // The video is saved at this point. A sidecar that can't be written must not take it down too.
+        val sidecar = runCatching { MediaSidecar.write(context, baseName, audioParameters) }.getOrNull()
+        return RecordingResult(uri, sidecar, baseName, audioParameters)
     }
 
     private fun cleanup(success: Boolean) {
         runCatching { videoCodec.stop() }
         runCatching { audioCodec.stop() }
-        videoCodec.release()
-        audioCodec.release()
-        inputSurface.release()
+        runCatching { videoCodec.release() }
+        runCatching { audioCodec.release() }
+        runCatching { inputSurface.release() }
         if (muxerStarted) runCatching { muxer.stop() }
-        muxer.release()
-        if (!success) outputUri?.let { resolver.delete(it, null, null) }
+        runCatching { muxer.release() }
+        if (!success) outputUri?.let { runCatching { resolver.delete(it, null, null) } }
     }
 
     companion object {
@@ -226,7 +263,8 @@ class RecordingEngine(
 
 data class RecordingResult(
     val videoUri: Uri,
-    val sidecarUri: Uri,
+    /** Null when the audio-settings file could not be written; the video itself is fine. */
+    val sidecarUri: Uri?,
     val baseName: String,
     val audioParameters: VhsAudioParameters,
 )

@@ -117,8 +117,18 @@ class VhsRenderer(
         // A redraw with no new camera frame (a slider, CLEAN, a photo) must not send the same time twice.
         if (engine != null && timestampNs > lastEncodedNs) {
             lastEncodedNs = timestampNs
-            engine.renderVideoFrame(timestampNs) {
-                render(engine.videoWidth, engine.videoHeight, elapsed, tall, held)
+            try {
+                engine.renderVideoFrame(timestampNs) {
+                    render(engine.videoWidth, engine.videoHeight, elapsed, tall, held)
+                }
+            } catch (error: Throwable) {
+                // A recording that can't go on ends with a message, never by taking the app down.
+                Log.e(TAG, "Recording stopped", error)
+                recordingEngine = null
+                isRecording = false
+                overlayDirty = true
+                runCatching { engine.releaseGl() }
+                engine.abort(error)
             }
         }
     }
@@ -351,8 +361,8 @@ class VhsRenderer(
                 val r = pixels.get(source).toInt() and 0xff
                 val g = pixels.get(source + 1).toInt() and 0xff
                 val b = pixels.get(source + 2).toInt() and 0xff
-                val a = pixels.get(source + 3).toInt() and 0xff
-                colors[destinationY * outputWidth + x] = (a shl 24) or (r shl 16) or (g shl 8) or b
+                // Always opaque: the surface now has an alpha channel, and a photo must not pick it up.
+                colors[destinationY * outputWidth + x] = (0xff shl 24) or (r shl 16) or (g shl 8) or b
             }
         }
         return Bitmap.createBitmap(colors, outputWidth, outputHeight, Bitmap.Config.ARGB_8888)
